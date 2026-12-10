@@ -31,6 +31,7 @@ object ReadCoordinator {
     private const val QUIET_MS = 2000L     // close after this long with no NEW message
     private const val RESCAN_MS = 600L     // how often to re-read while settling
     private const val MAX_SETTLE_MS = 8000L // hard cap on lingering in a chatty group
+    private const val LOCK_DELAY_MS = 1500L  // queue empty → wait this long, then screen off
     private const val PHOTO_LOOKBACK_SCREENS = 2      // only ever "just above the newest message"
     private const val RECENT_WINDOW_MS = 60 * 60 * 1000L  // the bubble must be from the last hour
     private const val RECENT_SKEW_MS = 10 * 60 * 1000L    // a slightly-future time is clock rounding
@@ -263,11 +264,27 @@ object ReadCoordinator {
     }
 
     private fun drain(ctx: Context) {
+        var ran = 0
         while (true) {
             val task = synchronized(this) { queue.removeFirstOrNull() } ?: break
             try { runTask(ctx, task) } catch (e: Exception) { AppLog.write(TAG, "ERROR: ${e.message}") }
+            ran++
         }
         synchronized(this) { busy = false }
+        // Nothing left to read — turn the screen off now instead of leaving it lit until the system
+        // timeout. Only after a cycle that actually ran (i.e. one that woke the screen), so someone
+        // driving the phone by hand (scrcpy) isn't locked out at random. Needs Screen lock = None:
+        // with no keyguard, "lock" is just screen-off, and the next read wakes straight into the app.
+        if (ran > 0) lockScreenWhenIdle()
+    }
+
+    private fun lockScreenWhenIdle() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
+        Thread.sleep(LOCK_DELAY_MS) // let the HOME transition finish
+        if (synchronized(this) { busy || queue.isNotEmpty() }) return // more work arrived — stay awake
+        val svc = UITreeAccessibilityService.instance ?: return
+        val ok = svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN)
+        AppLog.write(TAG, if (ok) "idle — screen off" else "idle — screen-off action refused")
     }
 
     private fun runTask(ctx: Context, task: Task) {
